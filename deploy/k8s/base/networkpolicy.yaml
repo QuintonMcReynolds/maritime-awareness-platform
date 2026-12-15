@@ -1,0 +1,31 @@
+# Default deny, then allow only: ingress controller -> api:8080, api -> DNS, api -> Postgres (RDS subnet), api -> HTTPS (AWS APIs)
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: default-deny
+spec:
+  podSelector: {}
+  policyTypes: [Ingress, Egress]
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: mda-api
+spec:
+  podSelector:
+    matchLabels: { app.kubernetes.io/name: mda-api }
+  policyTypes: [Ingress, Egress]
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels: { kubernetes.io/metadata.name: ingress-nginx }
+      ports: [{ port: 8080, protocol: TCP }]
+  egress:
+    - to:
+        - namespaceSelector: {}
+          podSelector:
+            matchLabels: { k8s-app: kube-dns }
+      ports: [{ port: 53, protocol: UDP }, { port: 53, protocol: TCP }]
+    - to:
+        - ipBlock: { cidr: 10.20.0.0/16 }
+      ports: [{ port: 5432, protocol: TCP }, { port: 443, protocol: TCP }]

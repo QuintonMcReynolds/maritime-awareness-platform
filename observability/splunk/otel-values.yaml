@@ -1,0 +1,20 @@
+clusterName: mda-prod
+splunkPlatform:
+  endpoint: https://splunk-hec.example.gov:8088/services/collector
+  index: mda
+  insecureSkipVerify: false
+logsCollection:
+  containers:
+    excludeAgentLogs: true
+agent:
+  config:
+    processors:
+      filter/mda_only:
+        logs:
+          include:
+            match_type: strict
+            resource_attributes:
+              - { key: k8s.namespace.name, value: mda }
+      resource/sourcetype:
+        attributes:
+          - { key: com.splunk.sourcetype, value: "mda:json", action: upsert }

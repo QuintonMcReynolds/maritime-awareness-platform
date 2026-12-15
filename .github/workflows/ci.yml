@@ -1,0 +1,146 @@
+name: ci
+on:
+  push:
+    branches: [main]
+  pull_request:
+permissions:
+  contents: read
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  # ---------- Code quality + SAST + dependency audit (SA-11, RA-5) ----------
+  python:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env: { POSTGRES_USER: mda, POSTGRES_PASSWORD: ci-only, POSTGRES_DB: mda }
+        ports: ["5432:5432"]
+        options: --health-cmd "pg_isready -U mda" --health-interval 5s --health-retries 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.12", cache: pip }
+      - run: pip install -e ".[dev,aws]" pytest-cov
+      - name: Lint (ruff, incl. flake8-bandit rules)
+        run: ruff check .
+      - name: Unit + Postgres integration tests
+        env:
+          TEST_DATABASE_URL: postgresql+psycopg://mda:ci-only@127.0.0.1:5432/mda
+        run: pytest -q -p no:logging --cov=mda --cov-report=term --cov-report=xml:evidence/coverage.xml --junitxml=evidence/junit.xml
+      - name: SAST (bandit)
+        run: bandit -r mda dags -ll -f json -o evidence/bandit.json || (bandit -r mda dags -ll; exit 1)
+      - name: Dependency vulnerabilities (pip-audit)
+        run: pip-audit --skip-editable --format json --output evidence/pip-audit.json || (pip-audit --skip-editable; exit 1)
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: { name: evidence-python, path: evidence/ }
+
+  web:
+    runs-on: ubuntu-latest
+    defaults:
+      run: { working-directory: web }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: 22, cache: npm, cache-dependency-path: web/package-lock.json }
+      - run: npm ci
+      - run: npm test
+      - run: npm run build
+      - name: npm audit (high+)
+        run: npm audit --omit=dev --audit-level=high
+
+  # ---------- Container: build, scan, SBOM (CM-8, RA-5, SI-2) ----------
+  container:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          load: true
+          tags: mda-api:ci
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+      - name: Smoke test the image
+        run: |
+          docker run -d --name api -p 8080:8080 --read-only --tmpfs /tmp --cap-drop ALL \
+            -e DATABASE_URL=sqlite+pysqlite:////tmp/mda.db mda-api:ci
+          for i in $(seq 1 20); do curl -fsS localhost:8080/healthz && break; sleep 1; done
+          curl -fsS localhost:8080/readyz
+          test "$(docker inspect -f '{{.Config.User}}' mda-api:ci)" = "10001:10001"
+      # Trivy run from a pinned image (not the GitHub Action) to limit CI supply-chain exposure
+      - name: Vulnerability scan (Trivy) - fail on fixable HIGH/CRITICAL
+        run: |
+          TRIVY="docker run --rm -v /var/run/docker.sock:/var/run/docker.sock -v $PWD:/out aquasec/trivy:0.58.1"
+          $TRIVY image --format json --output /out/trivy-image.json mda-api:ci
+          $TRIVY image --format spdx-json --output /out/sbom.spdx.json mda-api:ci
+          $TRIVY image --severity HIGH,CRITICAL --ignore-unfixed --exit-code 1 mda-api:ci
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: { name: evidence-container, path: "*.json" }
+
+  # ---------- IaC: fmt, validate, policy scan (CM-2, CM-6) ----------
+  iac:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: hashicorp/setup-terraform@v3
+      - name: terraform fmt
+        run: terraform fmt -check -recursive -diff infra
+      - name: terraform validate (dev, prod)
+        run: |
+          for env in dev prod; do
+            terraform -chdir=infra/envs/$env init -backend=false -input=false
+            terraform -chdir=infra/envs/$env validate
+          done
+      - name: Render Kubernetes overlays
+        run: |
+          mkdir -p rendered
+          for env in dev prod; do kubectl kustomize deploy/k8s/overlays/$env > rendered/$env.yaml; done
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.12" }
+      - run: pip install checkov ansible
+      - name: Policy-as-code (Checkov) - Terraform, Kubernetes, Dockerfile
+        run: |
+          checkov -d infra --framework terraform --quiet --compact
+          checkov -d rendered --framework kubernetes --quiet --compact
+          checkov -f Dockerfile --framework dockerfile --quiet --compact
+          checkov -d infra -d rendered -f Dockerfile --quiet -o json > checkov.json || true
+      - name: Ansible syntax check
+        run: |
+          printf '[all]\nlocalhost ansible_connection=local\n' > /tmp/hosts.ini
+          ansible-playbook -i /tmp/hosts.ini ansible/site.yml --syntax-check
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: { name: evidence-iac, path: "checkov.json" }
+
+  # ---------- Secrets in git history (IA-5, SC-28) ----------
+  secrets:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with: { fetch-depth: 0 }
+      - name: gitleaks
+        run: |
+          curl -sSL https://github.com/gitleaks/gitleaks/releases/download/v8.21.2/gitleaks_8.21.2_linux_x64.tar.gz | tar -xz gitleaks
+          ./gitleaks git --redact --verbose --report-format json --report-path gitleaks.json .
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: { name: evidence-secrets, path: gitleaks.json }
+
+  # ---------- Package audit evidence (CA-7) ----------
+  evidence:
+    needs: [python, web, container, iac, secrets]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with: { path: evidence, pattern: evidence-*, merge-multiple: true }
+      - name: Build evidence bundle
+        run: python compliance/build_evidence.py evidence --commit "$GITHUB_SHA" --run "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+      - uses: actions/upload-artifact@v4
+        with: { name: compliance-evidence-${{ github.sha }}, path: evidence/, retention-days: 400 }

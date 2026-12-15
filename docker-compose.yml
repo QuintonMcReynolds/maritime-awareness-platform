@@ -1,0 +1,40 @@
+# Local stack: Postgres + API + one-shot seed of synthetic AIS data.
+#   cp .env.example .env && docker compose up --build
+#   open http://localhost:8080/docs
+services:
+  db:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_DB: mda
+      POSTGRES_USER: mda
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set in .env}
+    ports: ["127.0.0.1:5432:5432"]
+    volumes: [pgdata:/var/lib/postgresql/data]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U mda -d mda"]
+      interval: 5s
+      retries: 20
+
+  api:
+    build: .
+    environment:
+      DATABASE_URL: postgresql+psycopg://mda:${POSTGRES_PASSWORD}@db:5432/mda
+      MDA_INGEST_TOKEN: ${MDA_INGEST_TOKEN:?set in .env}
+    ports: ["127.0.0.1:8080:8080"]
+    read_only: true
+    security_opt: ["no-new-privileges:true"]
+    cap_drop: [ALL]
+    depends_on:
+      db: { condition: service_healthy }
+
+  seed:
+    build: .
+    entrypoint: ["sh", "-c", "python -m mda.pipeline.generate /tmp/ais.jsonl && python -m mda.pipeline.etl /tmp/ais.jsonl --max-reject-rate 0.05"]
+    environment:
+      DATABASE_URL: postgresql+psycopg://mda:${POSTGRES_PASSWORD}@db:5432/mda
+    depends_on:
+      db: { condition: service_healthy }
+    restart: "no"
+
+volumes:
+  pgdata:

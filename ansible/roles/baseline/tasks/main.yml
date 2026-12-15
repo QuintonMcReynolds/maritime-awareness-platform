@@ -1,0 +1,95 @@
+- name: Install security packages
+  ansible.builtin.package:
+    name: [audit, chrony, aide]
+    state: present
+
+- name: Apply all security updates (SI-2)
+  ansible.builtin.dnf:
+    name: "*"
+    security: true
+    state: latest  # noqa package-latest
+  when: ansible_facts.pkg_mgr == "dnf"
+
+- name: Enable automatic security updates
+  ansible.builtin.package:
+    name: dnf-automatic
+    state: present
+  when: ansible_facts.pkg_mgr == "dnf"
+
+- name: Configure dnf-automatic for security updates only
+  community.general.ini_file:
+    path: /etc/dnf/automatic.conf
+    section: commands
+    option: "{{ item.option }}"
+    value: "{{ item.value }}"
+    mode: "0644"
+  loop:
+    - { option: upgrade_type, value: security }
+    - { option: apply_updates, value: "yes" }
+  when: ansible_facts.pkg_mgr == "dnf"
+
+- name: Enable timers and services
+  ansible.builtin.systemd:
+    name: "{{ item }}"
+    enabled: true
+    state: started
+  loop: [auditd, chronyd]
+
+- name: Harden sshd (AC-17, IA-2)
+  ansible.builtin.template:
+    src: sshd_hardening.conf.j2
+    dest: /etc/ssh/sshd_config.d/10-hardening.conf
+    owner: root
+    group: root
+    mode: "0600"
+    validate: /usr/sbin/sshd -t -f %s
+  notify: Restart sshd
+
+- name: Audit rules for identity, privilege and time changes (AU-2, AU-12)
+  ansible.builtin.copy:
+    dest: /etc/audit/rules.d/50-mda.rules
+    owner: root
+    group: root
+    mode: "0640"
+    content: |
+      -w /etc/passwd -p wa -k identity
+      -w /etc/group -p wa -k identity
+      -w /etc/shadow -p wa -k identity
+      -w /etc/sudoers -p wa -k privilege
+      -w /etc/sudoers.d/ -p wa -k privilege
+      -w /etc/ssh/sshd_config -p wa -k sshd
+      -a always,exit -F arch=b64 -S adjtimex,settimeofday,clock_settime -k time-change
+      -a always,exit -F arch=b64 -S execve -F euid=0 -F auid>=1000 -F auid!=unset -k root-commands
+  notify: Reload audit rules
+
+- name: Kernel network hardening (SC-7)
+  ansible.posix.sysctl:
+    name: "{{ item.key }}"
+    value: "{{ item.value }}"
+    sysctl_file: /etc/sysctl.d/60-mda.conf
+    reload: true
+  loop: "{{ sysctl_settings | dict2items }}"
+  vars:
+    sysctl_settings:
+      net.ipv4.conf.all.accept_redirects: 0
+      net.ipv4.conf.all.send_redirects: 0
+      net.ipv4.conf.all.accept_source_route: 0
+      net.ipv4.conf.all.log_martians: 1
+      net.ipv4.tcp_syncookies: 1
+      kernel.randomize_va_space: 2
+      fs.suid_dumpable: 0
+
+- name: Disable unused services (CM-7)
+  ansible.builtin.systemd:
+    name: "{{ item }}"
+    enabled: false
+    state: stopped
+  loop: [rpcbind, cups, avahi-daemon]
+  failed_when: false
+
+- name: Login warning banner (AC-8)
+  ansible.builtin.copy:
+    dest: /etc/issue.net
+    mode: "0644"
+    content: |
+      Authorized use only. Activity on this system is monitored and recorded.

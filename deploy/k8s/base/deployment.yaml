@@ -1,0 +1,69 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: mda-api
+  labels: { app.kubernetes.io/name: mda-api }
+  annotations:
+    checkov.io/skip1: CKV_K8S_43=Release pipeline pins the image by digest (kustomize edit set image ...@sha256) on promotion
+spec:
+  replicas: 2
+  revisionHistoryLimit: 5
+  strategy:
+    type: RollingUpdate
+    rollingUpdate: { maxUnavailable: 0, maxSurge: 1 }
+  selector:
+    matchLabels: { app.kubernetes.io/name: mda-api }
+  template:
+    metadata:
+      labels: { app.kubernetes.io/name: mda-api }
+    spec:
+      serviceAccountName: mda-api
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+        seccompProfile: { type: RuntimeDefault }
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: topology.kubernetes.io/zone
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector:
+            matchLabels: { app.kubernetes.io/name: mda-api }
+      containers:
+        - name: api
+          image: ghcr.io/quintonmcreynolds/maritime-awareness-platform:latest
+          imagePullPolicy: Always
+          ports:
+            - { name: http, containerPort: 8080 }
+          env:
+            - { name: LOG_LEVEL, value: INFO }
+            # Secrets are read from CSI-mounted files, never injected as env values
+            - { name: MDA_INGEST_TOKEN_FILE, value: /mnt/secrets/ingest_token }
+            - { name: DATABASE_URL_FILE, value: /mnt/secrets/database_url }
+          resources:
+            requests: { cpu: 100m, memory: 192Mi }
+            limits: { cpu: 500m, memory: 384Mi }
+          readinessProbe:
+            httpGet: { path: /readyz, port: http }
+            periodSeconds: 10
+          livenessProbe:
+            httpGet: { path: /healthz, port: http }
+            initialDelaySeconds: 10
+            periodSeconds: 20
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: { drop: [ALL] }
+          volumeMounts:
+            - { name: secrets, mountPath: /mnt/secrets, readOnly: true }
+            - { name: tmp, mountPath: /tmp }
+      volumes:
+        - name: secrets
+          csi:
+            driver: secrets-store.csi.k8s.io
+            readOnly: true
+            volumeAttributes: { secretProviderClass: mda-api-secrets }
+        - name: tmp
+          emptyDir: { sizeLimit: 64Mi }

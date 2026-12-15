@@ -1,0 +1,8 @@
+# Baseline hardening for Linux hosts outside the cluster (self-hosted CI runner, bastion).
+# Controls: AC-17 (remote access), AU-2/AU-12 (auditd), CM-6/CM-7 (config, least functionality), SI-2 (patching).
+#   ansible-playbook -i inventory/hosts.ini site.yml --check --diff     # dry run, produces evidence
+- name: Baseline hardening
+  hosts: all
+  become: true
+  roles:
+    - baseline
