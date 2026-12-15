@@ -109,14 +109,16 @@ jobs:
           checkov -d infra --framework terraform --quiet --compact
           checkov -d rendered --framework kubernetes --quiet --compact
           checkov -f Dockerfile --framework dockerfile --quiet --compact
-          checkov -d infra -d rendered -f Dockerfile --quiet -o json > checkov.json || true
+          checkov -d infra --framework terraform --quiet -o json > checkov-terraform.json || true
+          checkov -d rendered --framework kubernetes --quiet -o json > checkov-kubernetes.json || true
+          checkov -f Dockerfile --framework dockerfile --quiet -o json > checkov-dockerfile.json || true
       - name: Ansible syntax check
         run: |
           printf '[all]\nlocalhost ansible_connection=local\n' > /tmp/hosts.ini
           ansible-playbook -i /tmp/hosts.ini ansible/site.yml --syntax-check
       - uses: actions/upload-artifact@v4
         if: always()
-        with: { name: evidence-iac, path: "checkov.json" }
+        with: { name: evidence-iac, path: "checkov-*.json" }
 
   # ---------- Secrets in git history (IA-5, SC-28) ----------
   secrets:

@@ -65,14 +65,18 @@ def facts(d: Path) -> list[dict]:
                     "result": f"{len(s.get('packages', []))} packages inventoried", "pass": True,
                     "artifact": "sbom.spdx.json"})
 
-    if (k := _load(d / "checkov.json")) is not None:
-        reports = k if isinstance(k, list) else [k]
+    reports = []
+    for f in sorted(d.glob("checkov-*.json")):
+        k = _load(f)
+        if k is not None:
+            reports += k if isinstance(k, list) else [k]
+    if reports:
         passed = sum(r.get("summary", {}).get("passed", 0) for r in reports)
         failed = sum(r.get("summary", {}).get("failed", 0) for r in reports)
         skipped = sum(r.get("summary", {}).get("skipped", 0) for r in reports)
         out.append({"check": "IaC / K8s / Dockerfile policy (Checkov)", "controls": ["CM-2", "CM-6", "CM-7", "SC-7"],
                     "result": f"{passed} passed, {failed} failed, {skipped} risk-accepted (see poam.md)",
-                    "pass": failed == 0, "artifact": "checkov.json"})
+                    "pass": failed == 0, "artifact": "checkov-*.json"})
 
     if (g := d / "gitleaks.json").exists():
         n = len(_load(g) or [])
